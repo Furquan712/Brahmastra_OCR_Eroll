@@ -14,7 +14,7 @@ import { ensureOfficialParts, sameAcName } from "./official-parts.js";
 import { parseErollFilename } from "./cover.js";
 import { evalText, evalTruthFile } from "./ocr-eval.js";
 import { checkPopplerAvailable, pdfPageCount, removeQuiet, renderPage } from "./pdf.js";
-import { cachedRollPdfs, markDeletedByLetter, processPdf, type PdfContext } from "./pipeline.js";
+import { cachedRollPdfs, markDeletedByLetter, processPdf, recoverGenderFromName, type PdfContext } from "./pipeline.js";
 import { pushConfigFromEnv, pushPdf, pushRoll, type PushConfig, type RollItem } from "./push.js";
 import { buildSummary, summaryText, writeSummary } from "./summary.js";
 import { loadTemplates, selectTemplate } from "./templates.js";
@@ -343,10 +343,10 @@ async function runCommand(folder: string, opts: CliOverrides): Promise<number> {
           const kept = hash ? cache.getPdf(hash) : null;
           if (hash && !kept) throw new Error("cached result is no longer readable");
           if (kept) {
-            const n = markDeletedByLetter(kept);
-            if (n) {
+            const n = markDeletedByLetter(kept), g = recoverGenderFromName(kept, tpl);
+            if (n || g) {
               cache.putPdf(kept);
-              log.info("pdf", `${f}: from cache, ${n} card(s) with a deletion letter now marked deleted`);
+              log.info("pdf", `${f}: from cache, ${n} card(s) with a deletion letter now marked deleted, ${g} gender(s) recovered from a misfiled age line`);
             }
           }
           const r = kept ?? await processPdf(ctx, file);

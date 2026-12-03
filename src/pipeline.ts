@@ -758,6 +758,33 @@ export function markDeletedByLetter(r: PdfResult): number {
 }
 
 /**
+ * Older reads took a name line holding a label word (आयुष holds आयु, "age") for the age line and
+ * then stored the real age line as the name: "लिंग पुरुष", no age, no gender. Without the PDF the
+ * name and age cannot be read again, but the gender is right there: it is moved to its field and
+ * the false name is cleared (the row stays flagged). Returns how many cards changed.
+ */
+export function recoverGenderFromName(r: PdfResult, tpl: Template): number {
+  const labels = tpl.labels?.gender?.length ? tpl.labels.gender : ["लिंग"];
+  let n = 0;
+  for (const p of r.pages) for (const c of p.cards) {
+    if (c.genderEn || c.deleted || !c.nameHi) continue;
+    const lab = labels.find((l) => c.nameHi.startsWith(l));
+    if (!lab) continue;
+    const word = c.nameHi.slice(lab.length).replace(/^[\s:：]+/, "").trim();
+    const en = mapGender(word, tpl);
+    if (!en || !tpl.genderMap[word]) continue;
+    c.genderHi = word;
+    c.genderEn = en;
+    c.nameHi = "";
+    c.nameEn = "";
+    // the empty name is flagged name_missing by the validator when the rows are built
+    c.extraFlags = (c.extraFlags ?? []).filter((f) => f !== "gender_unreadable");
+    n++;
+  }
+  return n;
+}
+
+/**
  * --reread-flagged: OCR again only the pages of a cached PDF that hold an incomplete card, with the
  * current parser and stamp detector, and put the new pages into the cached result. A page is replaced
  * only when the new read has at least as many cards and fewer incomplete ones; either way it is

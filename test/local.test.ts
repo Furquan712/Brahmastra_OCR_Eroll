@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import sharp from "sharp";
 import { classifyHeader, cleanSectionName, parseBodyLines, parseCardBody, parseEpicText, parseFooterText, splitTextLines } from "../src/local.js";
-import { fixSerials, markDeletedByLetter } from "../src/pipeline.js";
+import { fixSerials, markDeletedByLetter, recoverGenderFromName } from "../src/pipeline.js";
 import type { PdfResult } from "../src/types.js";
 import { loadTemplates, selectTemplate } from "../src/templates.js";
 import { parseTsv, type TessResult } from "../src/tesseract.js";
@@ -243,4 +243,13 @@ test("a cached card with a deletion letter is marked deleted; a modification mar
   const r = { pages: [{ cards: [card("S"), card("#"), card(""), card("q"), card("E", true), card("H")] }] } as unknown as PdfResult;
   assert.equal(markDeletedByLetter(r), 2);
   assert.deepEqual(r.pages[0].cards.map((c) => c.deleted), [true, false, false, true, true, false]);
+});
+
+test("a cached card whose name is the gender line gets its gender back and loses the false name", () => {
+  const card = (nameHi: string, genderEn = "") => ({ nameHi, nameEn: "x", genderHi: "", genderEn, deleted: false, extraFlags: ["age_unreadable", "gender_unreadable"] });
+  const r = { pages: [{ cards: [card("लिंग पुरुष"), card("लिंग : महिला"), card("लिंगराज सिंह"), card("लिंग पुरुष", "Male")] }] } as unknown as PdfResult;
+  assert.equal(recoverGenderFromName(r, tpl), 2);
+  const [a, b, c2] = r.pages[0].cards;
+  assert.deepEqual([a.nameHi, a.genderEn, b.genderEn, c2.nameHi, c2.genderEn], ["", "Male", "Female", "लिंगराज सिंह", ""]);
+  assert.deepEqual(a.extraFlags, ["age_unreadable"]);
 });
