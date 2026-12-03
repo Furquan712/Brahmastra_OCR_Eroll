@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { classifyHeader, cleanSectionName, parseCardBody, parseEpicText, parseFooterText } from "../src/local.js";
-import { fixSerials } from "../src/pipeline.js";
+import sharp from "sharp";
+import { classifyHeader, cleanSectionName, parseBodyLines, parseCardBody, parseEpicText, parseFooterText, splitTextLines } from "../src/local.js";
+import { fixSerials, markDeletedByLetter } from "../src/pipeline.js";
+import type { PdfResult } from "../src/types.js";
 import { loadTemplates, selectTemplate } from "../src/templates.js";
 import { parseTsv, type TessResult } from "../src/tesseract.js";
 import { editDistance } from "../src/util.js";
@@ -176,4 +178,69 @@ test("parseFooterText reads the printed page number and total", () => {
   assert.equal(parseFooterText("Page 3 of 16").total, 16);
   assert.equal(parseFooterText("कुल पृष्ठ 42 - पृ 40").total, 42);
   assert.deepEqual(parseFooterText("nothing here"), { page: null, total: null, text: "nothing here" });
+});
+
+test("a name that contains a card label is still the name (आयुष holds आयु, लिंगवाल holds लिंग)", () => {
+  const ayush = parseCardBody(tess([
+    "नाम(90) :(90) आयुष(92) अग्रवाल(91)",
+    "पिता(96) का(96) नाम:(93) राजेश(85) अग्रवाल(96)",
+    "मकान(91) संख्या(92) :(92) 12(96)",
+    "आयु(93) :(92) 30(95) लिंग(92) :(92) पुरुष(97)",
+  ]), tpl);
+  assert.deepEqual([ayush.nameHi, ayush.age, ayush.genderHi, ayush.relationNameHi], ["आयुष अग्रवाल", 30, "पुरुष", "राजेश अग्रवाल"]);
+  const lingwal = parseCardBody(tess([
+    "नाम(90) :(90) आँचल(92) लिंगवाल(91)",
+    "पिता(96) का(96) नाम:(93) आयुष(85) लिंगवाल(96)",
+    "मकान(91) संख्या(92) :(92) 7(96)",
+    "आयु(93) :(92) 24(95) लिंग(92) :(92) महिला(97)",
+  ]), tpl);
+  assert.deepEqual([lingwal.nameHi, lingwal.age, lingwal.genderHi, lingwal.relationNameHi], ["आँचल लिंगवाल", 24, "महिला", "आयुष लिंगवाल"]);
+  // The age label lost to OCR: the gender word still finds the line, and a name holding one does not.
+  const mahima = parseCardBody(tess([
+    "नाम(90) :(90) महिला(92) देवी(91)",
+    "पति(96) का(96) नाम:(93) पुरुषोत्तम(85)",
+    "मकान(91) संख्या(92) :(92) 3(96)",
+    "आय(60) :(92) 51(95) लिग(60) :(92) महिला(97)",
+  ]), tpl);
+  assert.deepEqual([mahima.nameHi, mahima.age, mahima.genderHi], ["महिला देवी", 51, "महिला"]);
+});
+
+test("a relation printed as the bare label अन्य: is read as Other with the relative's name", () => {
+  const b = parseCardBody(tess(["नाम(95) :(95) राजीव(93)", "अन्य:(90) विनीता(92) देवी(94)", "मकान(95) संख्या(95) :(95) 0(90)", "आयु(95) :(95) 50(96) लिंग(95) :(95) पुरुष(96)"]), tpl);
+  assert.equal(b.nameHi, "राजीव");
+  assert.equal(b.relationTypeHi, "अन्य");
+  assert.equal(b.relationNameHi, "विनीता देवी");
+  assert.equal(b.age, 50);
+  // a name that merely starts with the word is still a name
+  const n = parseCardBody(tess(["नाम(95) :(95) अन्य(93) कुमार(93)", "पिता(95) का(95) नाम:(95) राम(92)", "मकान(95) संख्या(95) :(95) 1(90)", "आयु(95) :(95) 30(96) लिंग(95) :(95) पुरुष(96)"]), tpl);
+  assert.equal(n.nameHi, "अन्य कुमार");
+  assert.equal(n.relationTypeHi, "पिता");
+});
+
+test("Punjabi line-by-line read: a damaged name label still names the right line", () => {
+  const pb = selectTemplate(templates, "Punjab");
+  const a = parseBodyLines(tess(["ਨਾਸ:(70) ਪਰਮ(90) ਪਾਲ(90)", "ਪਿਤਾ(90) ਦਾ(90) ਨਾਮ(90) ਮੁਲਖ(88) ਰਾਜ(88)", "ਮਕਾਨ(90) ਨੰ.(90) :(90) 13(90)", "ਉਮਰ(90) :(90) 57(95) ਲਿੰਗ(90) :(90) ਪੁਰਸ਼(95)"]), pb);
+  assert.deepEqual([a.nameHi, a.relationTypeHi, a.relationNameHi, a.age], ["ਪਰਮ ਪਾਲ", "ਪਿਤਾ", "ਮੁਲਖ ਰਾਜ", 57]);
+  const b = parseBodyLines(tess(["ਨਾਮ:(90) ਮੀਨੂ(90) <<(20)", "ਪਤੀ(90) ਦਾ(90) ਨਾਂਮ:(60) ਅਮਿਤ(90) ਸ਼ਰਮਾ(90)", "ਮਕਾਨ(90) ਨੰ.(90) :(90) 4(90)", "ਉਮਰ(90) :(90) 37(95) ਲਿੰਗ(90) :(90) ਇਸਤਰੀ(95)"]), pb);
+  assert.deepEqual([b.nameHi, b.relationTypeHi, b.relationNameHi], ["ਮੀਨੂ", "ਪਤੀ", "ਅਮਿਤ ਸ਼ਰਮਾ"]);
+  // the house line is never taken for a name when the name line is missing
+  const c = parseBodyLines(tess(["ਮਕਾਨ(90) ਨੰ.(90) :(90) 11(90)", "ਉਮਰ(90) :(90) 21(95) ਲਿੰਗ(90) :(90) ਇਸਤਰੀ(95)"]), pb);
+  assert.deepEqual([c.nameHi, c.relationNameHi], ["", ""]);
+});
+
+test("splitTextLines finds the printed lines and ignores the card border", async () => {
+  const W = 300, H = 160, px = Buffer.alloc(W * H, 255);
+  for (let y = 0; y < H; y++) px[y * W + 2] = 0; // left border
+  for (let x = 0; x < W; x++) px[(H - 3) * W + x] = 0; // bottom border
+  [10, 45, 80, 115].forEach((top, k) => { for (let y = top; y < top + 24; y++) for (let x = 20 + k; x < 200; x += 5) px[y * W + x] = 0; }); // strokes staggered line to line
+  const lines = await splitTextLines(await sharp(px, { raw: { width: W, height: H, channels: 1 } }).png().toBuffer());
+  assert.deepEqual(lines.map((l) => l.top), [10, 45, 80, 115]);
+  assert.ok(lines.every((l) => l.height === 24));
+});
+
+test("a cached card with a deletion letter is marked deleted; a modification mark is not", () => {
+  const card = (marker: string, deleted = false) => ({ marker, deleted });
+  const r = { pages: [{ cards: [card("S"), card("#"), card(""), card("q"), card("E", true), card("H")] }] } as unknown as PdfResult;
+  assert.equal(markDeletedByLetter(r), 2);
+  assert.deepEqual(r.pages[0].cards.map((c) => c.deleted), [true, false, false, true, true, false]);
 });

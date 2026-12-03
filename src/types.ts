@@ -147,6 +147,8 @@ export interface PageResult {
   /** EPICs exactly as the model returned them (parallel to cards) - used to flag auto-corrections. */
   rawEpics?: string[];
   cover: CoverInfo | null;
+  /** Set when the page was read again by --reread-flagged (REREAD_VERSION of that build), so it is not read a third time. */
+  reread?: number;
   warnings: string[];
   usage: Usage;
   durationMs: number;

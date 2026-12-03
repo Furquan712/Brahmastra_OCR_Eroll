@@ -6,7 +6,7 @@
 import sharp from "sharp";
 import type { Band, Dims } from "./image.js";
 import { detectColumnBands, effectiveDensity, pageSharp, type PageSource } from "./image.js";
-import { asciiDigits, epicMatches, mapGender, mapRelation, normalizeEpic, parseIntLoose, parseSerialBox, tidyName } from "./normalize.js";
+import { asciiDigits, DELETION_REASONS, epicMatches, mapGender, mapRelation, normalizeEpic, parseIntLoose, parseSerialBox, tidyName } from "./normalize.js";
 import { labelAlternation, labelRegex, scriptLetters, type Template } from "./templates.js";
 import { tesseractBatch, type TessResult, type TessWord } from "./tesseract.js";
 import type { PageType } from "./types.js";
@@ -19,6 +19,7 @@ export interface LocalCard {
   /** DELETED-stamp features (see stampFromPixels); `deleted` is set when both pass their thresholds. */
   stampBand?: number;
   stampResidBand?: number;
+  stampInkBand?: number;
   /** Index of `rect` in the rectangles given to localReadCards (cells that were not cards are skipped). */
   index: number;
   serial: number | null;
@@ -146,6 +147,195 @@ export function regroupLines(res: TessResult): TessResult {
   return { text: lines.map((l) => l.text).join("\n"), words: groups.flat(), lines };
 }
 
+/**
+ * Splits a card body (greyscale PNG) into its printed text lines by the ink in each pixel row.
+ * Marks above or below a line (vowel signs, dots) join the nearest line; two lines whose marks touch
+ * come out as one tall band and are cut at the row with the least ink.
+ */
+export async function splitTextLines(bodyPng: Buffer): Promise<{ top: number; height: number }[]> {
+  const { data, info } = await sharp(bodyPng).greyscale().raw().toBuffer({ resolveWithObject: true });
+  const { width, height } = info;
+  // The crop can hold the card's own border: a column or row that is dark nearly end to end is a rule, not text.
+  const rule = new Array<boolean>(width).fill(false);
+  for (let x = 0; x < width; x++) {
+    let n = 0;
+    for (let y = 0; y < height; y++) if (data[y * width + x] < 140) n++;
+    rule[x] = n > height * 0.5;
+  }
+  const rows = new Array<number>(height).fill(0);
+  for (let y = 0; y < height; y++) {
+    let n = 0;
+    for (let x = 0; x < width; x++) if (!rule[x] && data[y * width + x] < 140) n++;
+    rows[y] = n > width * 0.6 ? 0 : n;
+  }
+  const min = Math.max(2, Math.round(width * 0.003));
+  let bands: { top: number; height: number }[] = [];
+  for (let y = 0, start = -1; y <= height; y++) {
+    const ink = y < height && rows[y] >= min;
+    if (ink && start < 0) start = y;
+    if (!ink && start >= 0) { bands.push({ top: start, height: y - start }); start = -1; }
+  }
+  if (!bands.length) return [];
+  const big = bands.map((b) => b.height).sort((a, b) => a - b);
+  const typical = big[Math.floor(big.length * 0.6)];
+  // small bands (a detached vowel sign or dot row) join the nearest line
+  for (let k = 0; k < bands.length; k++) {
+    const b = bands[k];
+    if (b.height >= typical * 0.45 || bands.length === 1) continue;
+    const up = k > 0 ? b.top - (bands[k - 1].top + bands[k - 1].height) : Infinity;
+    const down = k < bands.length - 1 ? bands[k + 1].top - (b.top + b.height) : Infinity;
+    if (Math.min(up, down) > typical * 0.5) continue;
+    const j = up <= down ? k - 1 : k + 1;
+    const top = Math.min(b.top, bands[j].top), end = Math.max(b.top + b.height, bands[j].top + bands[j].height);
+    bands[j] = { top, height: end - top };
+    bands.splice(k, 1);
+    k = -1;
+  }
+  bands = bands.filter((b) => b.height >= typical * 0.45);
+  const lineH = [...bands.map((b) => b.height)].sort((a, b) => a - b)[Math.floor((bands.length - 1) / 2)];
+  const out: { top: number; height: number }[] = [];
+  const cut = (b: { top: number; height: number }) => {
+    const n = Math.round(b.height / lineH);
+    if (n < 2) { out.push(b); return; }
+    const at = b.top + Math.round(b.height / n);
+    let best = at;
+    for (let y = at - Math.round(lineH * 0.3); y <= at + Math.round(lineH * 0.3); y++) if (y > b.top && y < b.top + b.height && rows[y] < rows[best]) best = y;
+    out.push({ top: b.top, height: best - b.top });
+    cut({ top: best, height: b.top + b.height - best });
+  };
+  bands.forEach(cut);
+  return out;
+}
+
+/**
+ * Reads each printed line of a card body on its own, top to bottom. Gurmukhi marks of one
+ * line reach into the rows of the next, so a straight cut leaves scraps of the neighbour in the crop
+ * and tesseract returns nothing. Each connected piece of ink goes whole to the line its centre lies
+ * in; only a piece that spans two lines (their strokes touch) is cut at the boundary row.
+ */
+export async function readBodyLines(bodyPng: Buffer, langs: string, workDir: string): Promise<TessResult> {
+  const bands = await splitTextLines(bodyPng);
+  if (!bands.length) return { text: "", words: [], lines: [] };
+  const { data, info } = await sharp(bodyPng).greyscale().raw().toBuffer({ resolveWithObject: true });
+  const W = info.width, H = info.height;
+  const lineH = [...bands.map((b) => b.height)].sort((x, y) => x - y)[Math.floor((bands.length - 1) / 2)];
+  // boundary row between line k and line k + 1
+  const bounds = bands.slice(1).map((b, k) => Math.round((bands[k].top + bands[k].height + b.top) / 2));
+  const lineOf = (y: number) => bounds.filter((c) => y >= c).length;
+  const owner = new Int16Array(W * H).fill(-1); // line index of each ink pixel
+  const seen = new Uint8Array(W * H);
+  const stack: number[] = [];
+  const marks: { pix: number[]; x0: number; x1: number; y0: number; y1: number }[] = [];
+  for (let start = 0; start < W * H; start++) {
+    if (seen[start] || data[start] >= 140) continue;
+    const pix: number[] = [];
+    let x0 = W, x1 = 0, y0 = H, y1 = 0, sy = 0;
+    stack.push(start); seen[start] = 1;
+    while (stack.length) {
+      const p = stack.pop()!, x = p % W, y = (p - x) / W;
+      pix.push(p); sy += y;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+        const q = ny * W + nx;
+        if (!seen[q] && data[q] < 140) { seen[q] = 1; stack.push(q); }
+      }
+    }
+    const h = y1 - y0 + 1, w = x1 - x0 + 1;
+    if (h > H * 0.5 || w > W * 0.6) continue; // the card's border
+    const spans = h > lineH * 1.4 && lineOf(y0) !== lineOf(y1);
+    const k = lineOf(sy / pix.length);
+    for (const p of pix) owner[p] = spans ? lineOf((p - (p % W)) / W) : k;
+    if (h < lineH * 0.45) marks.push({ pix, x0, x1, y0, y1 });
+  }
+  // A detached mark between two lines (the ੁ ੂ under a letter of the upper line, the tippi or bindi
+  // over a letter of the lower one) belongs to the letter it sits closest to, not to the side of the
+  // boundary row its centre happens to fall on.
+  const markPix = new Uint8Array(W * H);
+  for (const m of marks) for (const p of m.pix) markPix[p] = 1;
+  for (const m of marks) {
+    const gap = (step: -1 | 1): { d: number; k: number } => {
+      // only a mark that all but touches a letter: a colon's dots sit further from any other line
+      for (let d = 1; d <= Math.max(3, lineH * 0.12); d++) {
+        const y = step < 0 ? m.y0 - d : m.y1 + d;
+        if (y < 0 || y >= H) break;
+        for (let x = m.x0; x <= m.x1; x++) { const p = y * W + x; if (owner[p] >= 0 && !markPix[p]) return { d, k: owner[p] }; }
+      }
+      return { d: Infinity, k: -1 };
+    };
+    const up = gap(-1), down = gap(1);
+    if (up.d === Infinity && down.d === Infinity) continue;
+    const k = up.d <= down.d ? up.k : down.k;
+    for (const p of m.pix) owner[p] = k;
+  }
+  const crops: Buffer[] = [];
+  const tops: number[] = [];
+  for (let k = 0; k < bands.length; k++) {
+    let y0 = H, y1 = -1;
+    for (let p = 0; p < W * H; p++) if (owner[p] === k) { const y = (p - (p % W)) / W; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    if (y1 < 0) continue;
+    const top = Math.max(0, y0 - 2), h = Math.min(H, y1 + 3) - top;
+    const px = Buffer.alloc(W * h, 255);
+    for (let y = top; y < top + h; y++) for (let x = 0; x < W; x++) {
+      const p = y * W + x;
+      if (owner[p] === k) { px[(y - top) * W + x] = data[p]; continue; }
+      if (owner[p] >= 0 || data[p] < 140) continue;
+      // the grey fringe around this line's own strokes keeps the letters smooth
+      const near = (x > 0 && owner[p - 1] === k) || (x < W - 1 && owner[p + 1] === k) || (y > 0 && owner[p - W] === k) || (y < H - 1 && owner[p + W] === k);
+      if (near) px[(y - top) * W + x] = data[p];
+    }
+    tops.push(top);
+    crops.push(await sharp(px, { raw: { width: W, height: h, channels: 1 } }).resize({ width: W * 2, kernel: "lanczos3" }).normalise()
+      .extend({ top: 16, bottom: 16, left: 16, right: 16, background: "#fff" }).png().toBuffer());
+  }
+  // psm 11, not 7: tesseract's single-line mode returns nothing at all for many short lines ("ਨਾਮ : ਮੀਨੂ").
+  const res = crops.length ? await tesseractBatch(crops, { langs, psm: 11 }, workDir) : [];
+  // A line that still comes back empty is read raw (psm 13: no layout analysis at all), which needs
+  // the Latin model alongside to keep the word spaces.
+  const blank = res.map((r, k) => (r.words.some((w) => w.text.trim()) ? -1 : k)).filter((k) => k >= 0);
+  if (blank.length) {
+    const raw = await tesseractBatch(blank.map((k) => crops[k]), { langs: langs.includes("eng") ? langs : `eng+${langs}`, psm: 13 }, workDir);
+    blank.forEach((k, j) => { if (raw[j]) res[k] = raw[j]; });
+  }
+  const lines = res.map((r, k) => {
+    const words = r.words.filter((w) => w.text.trim()).sort((a, b) => a.x - b.x).map((w) => ({ ...w, y: tops[k] * 2, h: lineH * 2 }));
+    return { text: words.map((w) => w.text).join(" "), conf: words.length ? Math.min(...words.map((w) => w.conf)) : 0, words };
+  }).filter((l) => l.words.length);
+  return { text: lines.map((l) => l.text).join("\n"), words: lines.flatMap((l) => l.words), lines };
+}
+
+/**
+ * Parses a line-by-line read (readBodyLines). Each line stands alone there, so a damaged label is
+ * safe to accept: "ਨਮ:", "ਨਾਸ:", "ਨਾਗ:" at the start of a line is the name label, and the same word
+ * after one or two others ("ਪਤੀ ਦਾ ਨਾਂਮ:") is the relation label.
+ */
+export function parseBodyLines(res: TessResult, tpl: Template): BodyFields {
+  const out = parseCardBody(res, tpl);
+  if (tpl.script !== "gurmukhi") return out;
+  const G = "\u0A00-\u0A7F";
+  const nameLab = new RegExp(`^[^${G}]{0,2}ਨ[${G}]{1,3}\\s*[:：ਃ]\\s*(.+)$`, "u");
+  const relLab = new RegExp(`^[^${G}]{0,2}([${G}]+)\\s+(?:[${G}]+\\s+)?ਨ[${G}]{1,3}\\s*[:：ਃ]?\\s*(.+)$`, "u");
+  const relLabels = Object.keys(tpl.relationMap).filter((k) => !/ /.test(k));
+  const letters = new RegExp(`[${G}]{2}`, "u");
+  // junk after the value ("ਮੀਨੂ <<") is the photo box's edge
+  const clean = (v: string) => tidyName(v.replace(new RegExp(`[^${G}.\\s]+\\s*$`, "u"), ""));
+  out.nameHi = clean(out.nameHi);
+  out.relationNameHi = clean(out.relationNameHi);
+  for (const l of res.lines) {
+    const t = l.text.trim();
+    if (/ਮਕਾਨ|ਉਮਰ|ਲਿੰਗ/.test(t)) continue;
+    const n = nameLab.exec(t), r = n ? null : relLab.exec(t);
+    if (n && !out.nameHi && letters.test(n[1])) { out.nameHi = clean(n[1]); out.nameConf = l.conf * 0.8; }
+    if (r && !out.relationNameHi && letters.test(r[2])) {
+      out.relationNameHi = clean(r[2]);
+      out.relationConf = l.conf * 0.8;
+      out.relationTypeHi ||= relLabels.find((k) => t.includes(k)) ?? "";
+    }
+  }
+  return out;
+}
+
 export function parseCardBody(res: TessResult, tpl: Template): BodyFields {
   if (tpl.script === "gurmukhi") res = regroupLines(res);
   const out: BodyFields = {
@@ -188,9 +378,16 @@ export function parseCardBody(res: TessResult, tpl: Template): BodyFields {
 
   // 1. age/gender line: most distinctive (digits + gender word). A line carrying the age/gender label
   // wins over one that only contains a gender word ("Others: Veera ..." is a relation line).
-  const labelled = lines.findIndex((l) => ageRe.test(asciiDigits(l.text)) || genderRe.test(asciiDigits(l.text)));
+  // A label word can sit inside a person's name: आयुष holds आयु ("age"), लिंगवाल holds लिंग ("gender"),
+  // महिला / पुरुषोत्तम are gender words. Taking such a name line as the age line lost the age and the
+  // gender and left the real age line to be read as the name ("लिंग पुरुष"). So a line that carries
+  // the name label (the name line and the relation line both do) is never the age / gender line.
+  const nameLine = (t: string) => nameStartRe.test(t) || nameWord.test(t);
+  const hasAge = (t: string) => ageRe.test(asciiDigits(t)), hasGender = (t: string) => genderRe.test(asciiDigits(t));
+  const candidates = lines.map((l, i) => ({ l, i })).filter(({ l }) => !nameLine(l.text));
+  const labelled = (candidates.find(({ l }) => hasAge(l.text) && hasGender(l.text)) ?? candidates.find(({ l }) => hasAge(l.text) || hasGender(l.text)))?.i ?? -1;
   for (const [i, l] of lines.entries()) {
-    if (labelled >= 0 && i !== labelled) continue;
+    if (labelled >= 0 ? i !== labelled : nameLine(l.text)) continue;
     const t = asciiDigits(l.text);
     const g = findGender(t) || fuzzyGender(l.words.map((w) => w.text), genderWords, script);
     const ageM = /(?:^|[^\d])(\d{1,3})(?!\d)/.exec(t.replace(new RegExp(`^.*?${ageRe.source}`, "iu"), (m) => m.replace(/\d/g, " ")));
@@ -212,8 +409,9 @@ export function parseCardBody(res: TessResult, tpl: Template): BodyFields {
     // Punjabi: a line with words before "ਨਾਮ:" is the relation line ("<ਪਿਤਾ|ਪਤੀ|...> ਦਾ ਨਾਮ:"), even when
     // those words are misread ("ਤਾਂ ਦਾਂ ਨਾਮ: ...").
     if (!lab && script === "gurmukhi" && PA_RELATION_LINE.test(l.text)) lab = "";
-    // Usually "Fathers Name: X"; some English rolls print just "Others: X".
-    const bareLabel = script === "latin" && lab !== undefined && new RegExp(`^\\W{0,2}${lab}s?\\s*[:：]`, "i").test(l.text);
+    // Usually "Fathers Name: X" / "पिता का नाम: X"; a relation other than father, husband or mother is
+    // printed as the bare label: "Others: X", "अन्य: X", "ਹੋਰ: X".
+    const bareLabel = !!lab && new RegExp(`^[^\\p{L}\\p{M}]{0,2}${lab}${script === "latin" ? "s?" : ""}\\s*[:：ः]`, "iu").test(l.text);
     if (lab !== undefined && (nameWord.test(l.text) || bareLabel) && !nameStartRe.test(l.text)) {
       used.add(i);
       out.relationTypeHi = lab;
@@ -383,7 +581,26 @@ const STAMP_DILATE = 2;         // text edges: within 2 px of black at 200 dpi
 export const STAMP_BAND_MIN = 0.15;       // all grey ink: stamped >= 0.168, clean <= 0.172 (overlap on text-heavy cards)
 export const STAMP_RESID_BAND_MIN = 0.04; // grey ink away from text: stamped >= 0.045, clean <= 0.035
 
-export interface StampScore { band: number; residBand: number; stamped: boolean }
+// Outline stamp: since November 2026 the rolls of Goa and Uttarakhand (and newer Uttar Pradesh files) print
+// DELETED as a dark outlined word, not a grey watermark, so it leaves almost no grey ink away from text
+// and the residual measure above never fires. The same 30° band is therefore also measured on all dark
+// ink (v < 200) of the text area (left 62% of the card, below the serial row). Measured on 53,500 cards
+// (Goa AC 12, Uttarakhand AC 70, Noida): stamped >= 0.138, clean <= 0.132 but for one card in 10,000.
+// With the reason letter in the serial box as a second witness the lower threshold is safe; without a
+// letter only a clear band counts.
+const STAMP_INK_MAX = 200;
+const STAMP_INK_LEFT = 0.62;
+const STAMP_INK_TOP = 0.2;
+export const STAMP_INK_BAND_MIN = 0.15;        // no reason letter read
+export const STAMP_INK_BAND_MIN_MARKED = 0.12; // reason letter (E, S, R, Q, M, D) in the serial box
+
+export interface StampScore { band: number; residBand: number; inkBand: number; stamped: boolean }
+
+/** A card is printed as deleted: grey watermark (both grey measures), or a dark band, clear on its own or with the reason letter. */
+export function isStamped(s: StampScore, marker = ""): boolean {
+  if (s.stamped || s.inkBand >= STAMP_INK_BAND_MIN) return true;
+  return marker.toUpperCase() in DELETION_REASONS && s.inkBand >= STAMP_INK_BAND_MIN_MARKED;
+}
 
 /** Densest 30° band of a binary mask (row-major, h × w), as a fraction of the card width. */
 export function shearBand(mask: Uint8Array, w: number, h: number): number {
@@ -427,11 +644,13 @@ export function stampFromPixels(px: Uint8Array, w: number, h: number): StampScor
   const resid = new Uint8Array(n);
   for (let i = 0; i < n; i++) resid[i] = grey[i] && !near[i] ? 1 : 0;
   const band = shearBand(grey, w, h), residBand = shearBand(resid, w, h);
-  return { band, residBand, stamped: band >= STAMP_BAND_MIN && residBand >= STAMP_RESID_BAND_MIN };
+  const ink = new Uint8Array(n), x1 = Math.floor(w * STAMP_INK_LEFT);
+  for (let y = Math.floor(h * STAMP_INK_TOP); y < h; y++) for (let x = 0; x < x1; x++) if (px[y * w + x] < STAMP_INK_MAX) ink[y * w + x] = 1;
+  return { band, residBand, inkBand: shearBand(ink, w, h), stamped: band >= STAMP_BAND_MIN && residBand >= STAMP_RESID_BAND_MIN };
 }
 
 /** Stamp score of the card at `r` on the page; the crop is rescaled from `density` dpi to STAMP_DPI. */
-async function stampScore(page: PageSource, r: Rect, density: number): Promise<StampScore> {
+export async function stampScore(page: PageSource, r: Rect, density: number): Promise<StampScore> {
   const scale = STAMP_DPI / (density || 300);
   const w = Math.max(8, Math.round(r.width * scale));
   const { data, info } = await pageSharp(page).extract(r).greyscale().resize({ width: w, kernel: "lanczos3" }).raw().toBuffer({ resolveWithObject: true });
@@ -702,6 +921,18 @@ export async function localReadCards(pngPath: PageSource, rects: Rect[], tpl: Te
     });
   }
 
+  // Punjabi, last resort: cut the body into its printed lines and read each line alone, so the
+  // layout step has no neighbouring line to merge it with.
+  if (tpl.script === "gurmukhi") {
+    const redo = bodies.map((b, i) => (!b.nameHi || !b.relationNameHi ? i : -1)).filter((i) => i >= 0);
+    for (const i of redo) {
+      const x = parseBodyLines(await readBodyLines(bodyCrops[i], hindiOnly, workDir), tpl), b = bodies[i];
+      if (!b.nameHi && x.nameHi) { b.nameHi = x.nameHi; b.nameConf = x.nameConf; }
+      if (!b.relationNameHi && x.relationNameHi) { b.relationNameHi = x.relationNameHi; b.relationConf = x.relationConf; }
+      if (!b.relationTypeHi && x.relationTypeHi) b.relationTypeHi = x.relationTypeHi;
+    }
+  }
+
   // Second round: digits-only re-read of the age line where the body read is missing or unsure.
   const ageCandidates = bodies.map((b, i) => (b.ageLine && (b.age === null || b.ageGenderConf < 90) ? i : -1)).filter((i) => i >= 0);
   const ageJobs = (await Promise.all(
@@ -785,8 +1016,8 @@ export async function localReadCards(pngPath: PageSource, rects: Rect[], tpl: Te
       relationTypeHi: body.relationTypeHi, relationNameHi: body.relationNameHi, relationConf: body.relationConf,
       houseNo: body.houseNo, houseConf: body.houseConf,
       age: body.age, genderHi: body.genderHi, ageGenderConf: body.ageGenderConf,
-      deleted: body.deleted || stampScores[i].stamped,
-      stampBand: stampScores[i].band, stampResidBand: stampScores[i].residBand,
+      deleted: body.deleted || isStamped(stampScores[i], marker),
+      stampBand: stampScores[i].band, stampResidBand: stampScores[i].residBand, stampInkBand: stampScores[i].inkBand,
       escalate,
       confidence: Math.max(0, Math.min(...key)),
     });

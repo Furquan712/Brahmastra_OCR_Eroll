@@ -32,6 +32,28 @@ export class ResultCache {
     }
   }
 
+  /**
+   * File name and hash of every finished PDF in the cache, read from the head of each result file
+   * (the cache holds tens of thousands of results; parsing them all would take minutes).
+   */
+  listPdfs(): { hash: string; file: string }[] {
+    const out: { hash: string; file: string }[] = [];
+    const buf = Buffer.alloc(1024);
+    for (const name of fs.readdirSync(this.dir)) {
+      if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
+      try {
+        const fd = fs.openSync(path.join(this.dir, name), "r");
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        fs.closeSync(fd);
+        const m = /"file":\s*("(?:[^"\\]|\\.)*")/.exec(buf.toString("utf8", 0, n));
+        if (m) out.push({ hash: name.slice(0, 64), file: JSON.parse(m[1]) as string });
+      } catch {
+        // unreadable entry: not listed
+      }
+    }
+    return out;
+  }
+
   putPdf(r: PdfResult): void {
     const f = this.pdfFile(r.hash);
     fs.writeFileSync(f + ".tmp", JSON.stringify(r, null, 1));

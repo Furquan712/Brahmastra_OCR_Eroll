@@ -390,7 +390,22 @@ Useful options (all also settable in `.env`, see `.env.example`):
 --threshold 0.7                   --template <name>       --limit-pages N   (smoke test)
 --force   (ignore cache)          --bom   (Excel-friendly CSV)   --dry-run
 --page-concurrency N  (pages in parallel, default CPU cores)      --no-learn  (skip name memory)
+--reread-flagged  (re-OCR only cached pages holding a card with no name, relative, age or gender)
+--from-cache      (also take the roll's PDFs that are gone from the folder out of the result cache)
 ```
+
+Repairing rolls that are already cached:
+
+```
+node dist/restamp-cli.js "<State>/<AC folder>" [--write]   # re-measure the DELETED stamp, no OCR
+node dist/cli.js run "<State>/<AC folder>" --reread-flagged --push
+node dist/cli.js run "<State>/<AC folder>" --from-cache --push   # folder emptied: push from the cache
+```
+
+`restamp-cli` renders only pages with a candidate card (a deletion letter in the serial box, or no
+gender) and marks stamped cards deleted; it never un-deletes. `--from-cache` cannot see the stamp
+(no PDF), so it marks deleted only the cards that carry a deletion letter (E, S, R, Q, M, D). A push
+after either re-sends only the parts whose rows changed.
 
 ### Push into the dashboard (no manual upload)
 

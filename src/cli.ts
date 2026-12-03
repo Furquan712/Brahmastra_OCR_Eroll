@@ -14,7 +14,7 @@ import { ensureOfficialParts, sameAcName } from "./official-parts.js";
 import { parseErollFilename } from "./cover.js";
 import { evalText, evalTruthFile } from "./ocr-eval.js";
 import { checkPopplerAvailable, pdfPageCount, removeQuiet, renderPage } from "./pdf.js";
-import { processPdf, type PdfContext } from "./pipeline.js";
+import { cachedRollPdfs, markDeletedByLetter, processPdf, type PdfContext } from "./pipeline.js";
 import { pushConfigFromEnv, pushPdf, pushRoll, type PushConfig, type RollItem } from "./push.js";
 import { buildSummary, summaryText, writeSummary } from "./summary.js";
 import { loadTemplates, selectTemplate } from "./templates.js";
@@ -53,6 +53,8 @@ function addCommonOptions(cmd: Command): Command {
     .option("--threshold <n>", "confidence threshold for low_confidence flag (default 0.7)", (v) => Number(v))
     .option("--limit-pages <n>", "only process the first N pages of each PDF (smoke tests)", (v) => Number(v))
     .option("--force", "ignore cached results and re-OCR")
+    .option("--from-cache", "also take the roll's PDFs that are no longer in the folder from the result cache (no OCR); a card with a deletion-reason letter is marked deleted, since its stamp cannot be measured again")
+    .option("--reread-flagged", "re-OCR only the cached pages that hold a card with no name, relative, age or gender (not deleted cards)")
     .option("--no-learn", "do not read or update the cross-PDF Hindi name memory (data/learned/hi-names.json)")
     .option("--bom", "write a UTF-8 BOM at the start of the CSV (Excel-friendly)")
     .option("--push", "after each PDF, push its rows into the dashboard (needs DASHBOARD_URL and DASHBOARD_INGEST_TOKEN in .env; or OCR_PUSH=true)")
@@ -252,9 +254,16 @@ async function runCommand(folder: string, opts: CliOverrides): Promise<number> {
   if (!c.parsed) {
     log.warn("run", `folder name "${path.basename(c.folder)}" does not match "<AC No>-<AC Name>-<Year>-<Draft|Final>"; output will be ${csvName}`);
   }
-  const pdfs = fs.readdirSync(c.folder).filter((f) => /\.pdf$/i.test(f)).sort(naturalCompare);
+  const onDisk = fs.readdirSync(c.folder).filter((f) => /\.pdf$/i.test(f)).sort(naturalCompare);
+  // --from-cache: PDFs of this roll that were read before and are no longer in the folder.
+  const cacheOnly = new Map<string, string>();
+  if (cfg.fromCache && c.parsed) {
+    for (const e of cachedRollPdfs(new ResultCache(cfg.cacheDir), c)) if (!onDisk.includes(e.file)) cacheOnly.set(e.file, e.hash);
+    log.info("run", `--from-cache: ${cacheOnly.size} PDF(s) of this roll are in the cache and not in the folder`);
+  }
+  const pdfs = [...onDisk, ...cacheOnly.keys()].sort(naturalCompare);
   if (pdfs.length === 0) {
-    log.error("run", "no PDF files found in folder");
+    log.error("run", cfg.fromCache ? "no PDF files in the folder and none of this roll in the cache" : "no PDF files found in folder");
     await log.close();
     return 2;
   }
@@ -330,7 +339,17 @@ async function runCommand(folder: string, opts: CliOverrides): Promise<number> {
         const file = path.join(c.folder, f);
         try {
           const before = client?.stats.calls ?? 0;
-          const r = await processPdf(ctx, file);
+          const hash = cacheOnly.get(f);
+          const kept = hash ? cache.getPdf(hash) : null;
+          if (hash && !kept) throw new Error("cached result is no longer readable");
+          if (kept) {
+            const n = markDeletedByLetter(kept);
+            if (n) {
+              cache.putPdf(kept);
+              log.info("pdf", `${f}: from cache, ${n} card(s) with a deletion letter now marked deleted`);
+            }
+          }
+          const r = kept ?? await processPdf(ctx, file);
           if (names && r.status === "ok") {
             const added = names.learnFrom(r.hash, r.pages.flatMap((p) => p.cards));
             names.save();
