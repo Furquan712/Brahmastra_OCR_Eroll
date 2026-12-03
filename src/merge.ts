@@ -15,7 +15,8 @@ export function actionOf(section: PageResult["section"], card: VoterCard): { sta
   if (section === "modification") return { status: "modified", reason: "" };
   if (section === "supplement") return { status: "added", reason: "" };
   // "#" before a main-roll serial: modified as per a supplement (the footer legend "#/#1 Modified as per supplement").
-  if (marker === "#") return { status: "modified", reason: "" };
+  // Tesseract reads the "#" as H or F on about a quarter of such cards; neither is a reason letter.
+  if (marker === "#" || marker === "H" || marker === "F") return { status: "modified", reason: "" };
   return { status: "existing", reason: "" };
 }
 

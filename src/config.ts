@@ -36,6 +36,10 @@ export interface Config {
   templatesDir: string;
   templateOverride?: string;
   force: boolean;
+  /** --reread-flagged: OCR again only the cached pages that hold an incomplete card. */
+  rereadFlagged: boolean;
+  /** --from-cache: also take the roll's PDFs that are no longer on disk from the result cache. */
+  fromCache: boolean;
   limitPages?: number;
   dryRun: boolean;
   bom: boolean;
@@ -96,6 +100,8 @@ export interface CliOverrides {
   provider?: string;
   model?: string;
   force?: boolean;
+  rereadFlagged?: boolean;
+  fromCache?: boolean;
   /** false from --no-learn */
   learn?: boolean;
   limitPages?: number;
@@ -206,6 +212,8 @@ export function buildConfig(o: CliOverrides, projectRoot: string): Config {
       : path.join(projectRoot, "templates"),
     templateOverride: o.template,
     force: Boolean(o.force),
+    rereadFlagged: Boolean(o.rereadFlagged),
+    fromCache: Boolean(o.fromCache),
     learnNames: o.learn !== false && envBool("OCR_NAME_MEMORY", true),
     limitPages: o.limitPages,
     dryRun: Boolean(o.dryRun),

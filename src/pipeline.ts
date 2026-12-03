@@ -3,23 +3,23 @@ import path from "node:path";
 import { RESULT_SCHEMA_VERSION, type ResultCache } from "./cache.js";
 import type { Config } from "./config.js";
 import { correctNames } from "./consensus.js";
-import { applyCoverMeta, buildCover, COVER_SCHEMA, CoverModelZ, coverPrompt, looksLikeCover, parseCoverText, parseErollFilename, filePartNo, parseSupplementHeader, readCoverPage, type CoverModelOut } from "./cover.js";
+import { applyCoverMeta, buildCover, COVER_SCHEMA, CoverModelZ, coverPrompt, looksLikeCover, parseCoverText, parseErollFilename, filePartNo, parseSupplementHeader, readCoverPage, STATE_CODES, type CoverModelOut } from "./cover.js";
 import {
   cropBand, cropRect, detectColumnBands, detectRowBands, downscaleForClassification,
   imageDims, isBlank, templateRowBands, type Band, type Dims,
 } from "./image.js";
 import { cardRects, classifyHeader, localReadCards, readHeaderText, readPrintedPage, type FooterRead, type LocalCard, type Rect } from "./local.js";
 import type { Logger } from "./logger.js";
-import { cleanName, INDIC, mapGender, mapRelation, normalizeCard } from "./normalize.js";
+import { cleanName, DELETION_REASONS, INDIC, mapGender, mapRelation, normalizeCard } from "./normalize.js";
 import { applyOfficialPartName } from "./official-parts.js";
 import { punjabiNames } from "./pa-names.js";
 import { pdfPageCount, removeQuiet, renderPage } from "./pdf.js";
 import { classifyPrompt, extractPrompt, systemPrompt } from "./prompts.js";
 import { CLASSIFY_JSON_SCHEMA, ClassifyZ, EXTRACT_JSON_SCHEMA, ExtractZ, type CardOut } from "./schemas.js";
 import type { Template } from "./templates.js";
-import type { CoverInfo, PageResult, PageType, PdfResult, Usage, VoterCard } from "./types.js";
+import type { ConstituencyInfo, CoverInfo, PageResult, PageType, PdfResult, Usage, VoterCard } from "./types.js";
 import { VOTER_PAGE_TYPES } from "./types.js";
-import { errMsg, Semaphore, sha256File } from "./util.js";
+import { errMsg, naturalCompare, Semaphore, sha256File } from "./util.js";
 import type { NameMemory } from "./name-memory.js";
 import type { Transliterator } from "./translit.js";
 import type { VisionClient } from "./vision/index.js";
@@ -714,6 +714,94 @@ export function applyFilePartNo(result: Pick<PdfResult, "partNo" | "cover">, fil
 }
 
 /** Processes one PDF end to end, with page-level resume. Never throws for a bad PDF: returns status "failed". */
+/** Bumped when a parser or detector fix makes a second look at already re-read pages worthwhile. */
+export const REREAD_VERSION = 1;
+
+/** A live card the first read left incomplete: no name, no relative, no usable age or no gender. */
+export function incompleteCard(c: VoterCard): boolean {
+  if (c.deleted) return false;
+  return !c.nameHi || !c.relationNameHi || c.age === null || c.age < 18 || !c.genderEn;
+}
+
+/**
+ * The cached PDFs of one roll (state, AC, year, Draft / Final, supplement) by ECI file name, newest
+ * read first when a file was cached more than once. Used where the PDFs themselves are gone.
+ */
+export function cachedRollPdfs(cache: ResultCache, c: ConstituencyInfo): { hash: string; file: string }[] {
+  const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  const byFile = new Map<string, { hash: string; file: string; at: string }>();
+  for (const e of cache.listPdfs()) {
+    const fn = parseErollFilename(e.file);
+    if (!fn || !fn.stateCode || fn.acNo !== String(Number(c.acNo)) || !same(STATE_CODES[fn.stateCode] ?? "", c.state)) continue;
+    if (fn.year !== c.year || fn.type !== c.type || fn.supplementNo !== (c.supplementNo ?? "")) continue;
+    const r = cache.getPdf(e.hash);
+    if (!r) continue;
+    const prev = byFile.get(e.file);
+    if (!prev || r.finishedAt > prev.at) byFile.set(e.file, { ...e, at: r.finishedAt });
+  }
+  return [...byFile.values()].map(({ hash, file }) => ({ hash, file })).sort((a, b) => naturalCompare(a.file, b.file));
+}
+
+/**
+ * A cached PDF whose file is gone cannot be measured for the DELETED stamp again. What is left of
+ * the stamp in its read is the reason letter in the serial box (E, S, R, Q, M, D), printed only on
+ * deleted electors: such a card is marked deleted. Returns how many cards changed.
+ */
+export function markDeletedByLetter(r: PdfResult): number {
+  let n = 0;
+  for (const p of r.pages) for (const c of p.cards) {
+    if (c.deleted || !((c.marker ?? "").trim().toUpperCase() in DELETION_REASONS)) continue;
+    c.deleted = true;
+    n++;
+  }
+  return n;
+}
+
+/**
+ * --reread-flagged: OCR again only the pages of a cached PDF that hold an incomplete card, with the
+ * current parser and stamp detector, and put the new pages into the cached result. A page is replaced
+ * only when the new read has at least as many cards and fewer incomplete ones; either way it is
+ * marked so that it is not read a third time. Returns the number of pages replaced.
+ */
+export async function rereadFlaggedPages(ctx: PdfContext, pdfFile: string, cached: PdfResult): Promise<number> {
+  const { cfg, log, cache, tpl } = ctx;
+  const base = path.basename(pdfFile);
+  const todo = cached.pages.map((p, i) => ({ p, i })).filter(({ p }) => (p.reread ?? 0) < REREAD_VERSION && p.cards.some(incompleteCard));
+  if (!todo.length) return 0;
+  const tmpDir = path.join(cfg.tmpDir, cached.hash.slice(0, 12));
+  const pageSem = ctx.pageSem ?? new Semaphore(cfg.pageConcurrency);
+  let replaced = 0, before = 0, after = 0, becameDeleted = 0;
+  await Promise.all(todo.map(({ p, i }) => pageSem.run(async () => {
+    let png: string | null = null;
+    try {
+      png = await renderPage(pdfFile, p.page, cfg.dpi, tmpDir);
+      const pr = await processPage(ctx, pdfFile, p.page, png);
+      const was = p.cards.filter(incompleteCard).length, now = pr.cards.filter(incompleteCard).length;
+      before += was;
+      if (pr.cards.length >= p.cards.length && now < was) {
+        if (tpl.script !== "latin" && process.env.OCR_CONSENSUS !== "false" && correctNames(pr.cards, { known: knownNames(ctx) })) fillEnglish(pr.cards, ctx.translit, tpl.script);
+        becameDeleted += pr.cards.filter((c) => c.deleted).length - p.cards.filter((c) => c.deleted).length;
+        pr.cover = pr.cover ?? p.cover;
+        pr.reread = REREAD_VERSION;
+        cached.pages[i] = pr;
+        replaced++;
+        after += now;
+      } else {
+        p.reread = REREAD_VERSION;
+        after += was;
+      }
+    } catch (e) {
+      log.warn("reread", `${base} p${p.page}: ${errMsg(e)}; kept the cached page`);
+    } finally {
+      if (png) removeQuiet(png);
+    }
+  })));
+  removeQuiet(tmpDir);
+  cache.putPdf(cached);
+  log.info("reread", `${base}: ${todo.length} page(s) read again, ${replaced} replaced; incomplete cards ${before} -> ${after}${becameDeleted > 0 ? `, ${becameDeleted} now marked deleted` : ""}`);
+  return replaced;
+}
+
 export async function processPdf(ctx: PdfContext, pdfFile: string): Promise<PdfResult> {
   const { cfg, log, cache, tpl } = ctx;
   const base = path.basename(pdfFile);
@@ -730,6 +818,7 @@ export async function processPdf(ctx: PdfContext, pdfFile: string): Promise<PdfR
   const cached = cache.getPdf(hash);
   if (cached) {
     log.info("pdf", `${base}: cached result (${cached.pages.reduce((n, p) => n + p.cards.length, 0)} cards, ${cached.model}) - skipping OCR`);
+    if (cfg.rereadFlagged) await rereadFlaggedPages(ctx, pdfFile, cached);
     refreshEnglish(cached.pages, ctx.translit, tpl);
     cached.cover = cached.pages.find((x) => x.cover)?.cover ?? null;
     applyFilePartNo(cached, base);
