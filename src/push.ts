@@ -145,8 +145,9 @@ function loadLedger(file: string): Ledger {
 
 function saveLedger(file: string, l: Ledger): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file + ".tmp", JSON.stringify(l, null, 1));
-  fs.renameSync(file + ".tmp", file);
+  const tmp = `${file}.${process.pid}.tmp`; // per-process: a watcher and a repair run can share a ledger
+  fs.writeFileSync(tmp, JSON.stringify(l, null, 1));
+  fs.renameSync(tmp, file);
 }
 
 function rowsHash(voters: DashboardVoter[], parts: DashboardPart[]): string {
