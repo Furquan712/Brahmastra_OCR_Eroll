@@ -87,7 +87,8 @@ export class NameMemory {
       minPdfs: this.minPdfs,
       tokens: Object.fromEntries([...this.tokens].sort(([a], [b]) => a.localeCompare(b)).map(([t, hs]) => [t, [...hs]])),
     };
-    const tmp = `${this.file}.tmp`;
+    // per-process name: two jobs sharing one memory file must not rename each other's temp file away
+    const tmp = `${this.file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data) + "\n");
     fs.renameSync(tmp, this.file);
   }

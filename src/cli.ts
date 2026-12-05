@@ -350,7 +350,8 @@ async function runCommand(folder: string, opts: CliOverrides): Promise<number> {
             }
           }
           const r = kept ?? await processPdf(ctx, file);
-          if (names && r.status === "ok") {
+          // a result taken from the cache was learnt from when it was first read
+          if (names && r.status === "ok" && !kept) {
             const added = names.learnFrom(r.hash, r.pages.flatMap((p) => p.cards));
             names.save();
             if (added) log.info("learn", `${r.file}: ${added} Hindi name token(s) newly trusted by the name memory`);
